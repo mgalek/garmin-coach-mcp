@@ -1,0 +1,5 @@
+fastmcp==4.2.9
+py-key-value-aio[firestore]==0.5.0
+httpx==0.28.1
+garmin-fit-sdk==21.223.0
+tzdata
