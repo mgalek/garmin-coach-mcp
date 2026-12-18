@@ -21,7 +21,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from garmin import GarminClient, GarminError
-from sleep_android import SleepAsAndroid, SleepSourceError
+from sleep_android import SleepAsAndroid, SleepSourceError, merge_sessions
 
 log = logging.getLogger("garmin-mcp")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
@@ -32,6 +32,7 @@ CLAUDE_CALLBACKS = [
 ]
 
 SAA_ENABLED = os.environ.get("SLEEP_AS_ANDROID", "on").strip().lower() not in ("off", "false", "0", "no")
+MERGE_GAP_MIN = int(os.environ.get("SLEEP_MERGE_GAP_MIN", "60"))
 PREFER_SAA = os.environ.get("PREFER_SLEEP_AS_ANDROID", "false").strip().lower() in ("true", "1", "yes", "on")
 
 INSTRUCTIONS = """\
@@ -699,7 +700,8 @@ async def get_sleep_as_android(start_date: DateArg = None, end_date: DateArg = N
     """Sleep as Android records, read from the owner's Google Drive backup.
     One entry per tracked sleep, dated by wake-up day: bedtime, wake, time in bed, sleep minutes,
     deep-sleep %, light/deep/REM/awake minutes where the app logged phases, cycles, the owner's rating,
-    snoring, noise, tags and notes. Defaults to the last 7 days; up to 62. Naps appear as extra entries."""
+    snoring, noise, tags and notes. Defaults to the last 7 days; up to 62. Each session appears as the app saved it, so
+    naps and nights tracked in pieces show as extra entries; get_combined_sleep and compare_sleep merge split nights."""
     s, e = await date_range(start_date, end_date, 7, 62)
     records, f = await saa_records()
     nights = [r for r in records if _in_range(r, s, e)]
@@ -722,7 +724,7 @@ def _minutes_between(a: str | None, b: str | None) -> int | None:
 async def compare_sleep(start_date: DateArg = None, end_date: DateArg = None) -> dict:
     """Night-by-night comparison of Sleep as Android against Garmin's
     sleep tracking: bedtime and wake differences, total sleep and stage minutes side by side, plus
-    average differences. Uses the longest Sleep as Android session per night. Defaults to the last
+    average differences. Sleep as Android sessions split by a short gap are merged into one night. Defaults to the last
     14 nights; up to 31."""
     s, e = await date_range(start_date, end_date, 14, 31)
     (records, f), garmin_raw = await asyncio.gather(
@@ -742,7 +744,8 @@ async def compare_sleep(start_date: DateArg = None, end_date: DateArg = None) ->
             row: dict[str, Any] = {"date": d}
             if a:
                 row["sleep_as_android"] = {k: a.get(k) for k in ("bedtime", "wake", "sleep_min", "deep_pct", "light_min",
-                                                                   "deep_min", "rem_min", "awake_min", "rating_out_of_5")
+                                                                   "deep_min", "rem_min", "awake_min", "rating_out_of_5",
+                                                                   "segments")
                                            if a.get(k) is not None}
             if g:
                 row["garmin"] = {k: g.get(k) for k in ("bedtime", "wake", "total_sleep_min", "light_min", "deep_min",
@@ -780,9 +783,10 @@ async def compare_sleep(start_date: DateArg = None, end_date: DateArg = None) ->
 # ---------------------------------------------------------------------------
 
 def _main_records(records: list[dict], s: dt.date, e: dt.date) -> dict[str, dict]:
-    """Longest Sleep as Android session per wake-up day (naps are left out)."""
+    """The main night per wake-up day: split sessions are merged first (see merge_sessions), then the longest
+    remaining session wins, so naps are left out."""
     main: dict[str, dict] = {}
-    for r in records:
+    for r in merge_sessions(records, MERGE_GAP_MIN):
         if _in_range(r, s, e) and r.get("sleep_min", 0) >= main.get(r["date"], {}).get("sleep_min", -1):
             main[r["date"]] = r
     return main
@@ -819,7 +823,8 @@ def merge_night(d: str, a: dict | None, g: dict | None, hrv: dict | None, hr_win
     if a:
         row["window_source"] = "Sleep as Android"
         for k in ("bedtime", "wake", "time_in_bed_min", "sleep_min", "deep_pct", "light_min", "deep_min", "rem_min",
-                  "awake_min", "cycles", "rating_out_of_5", "snoring_min", "tags", "note"):
+                  "awake_min", "cycles", "rating_out_of_5", "snoring_min", "tags", "note", "segments",
+                  "gap_between_segments_min"):
             if a.get(k) is not None:
                 row[k] = a[k]
     elif g:
@@ -861,7 +866,8 @@ async def get_combined_sleep(start_date: DateArg = None, end_date: DateArg = Non
     """One merged view per night, the way the owner reads sleep: bedtime, wake, sleep minutes and stages from
     Sleep as Android (falls back to Garmin on nights the app missed), and Garmin's overnight HRV, resting heart
     rate and respiration. Heart rate is recalculated from Garmin's 2-minute samples over the Sleep as Android
-    window. When the two apps disagree on timing, the difference is shown. Defaults to the last 7 nights; up to 31."""
+    window (from first bedtime to last wake, gaps included, when a night was recorded in pieces; the pieces are listed
+    under segments). When the two apps disagree on timing, the difference is shown. Defaults to the last 7 nights; up to 31."""
     s, e = await date_range(start_date, end_date, 7, 31)
     zone = await tz()
     (records, f), garmin_raw, hrv_raw = await asyncio.gather(

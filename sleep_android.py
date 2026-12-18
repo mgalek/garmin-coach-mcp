@@ -182,6 +182,71 @@ def parse_export(text: str) -> list[dict[str, Any]]:
     return records
 
 
+NAP_START_HOURS = (12, 18)  # a session starting between noon and 6 p.m. is a nap, never part of a night
+
+
+def _is_afternoon(rec: dict[str, Any]) -> bool:
+    hour = dt.datetime.fromisoformat(rec["bedtime"]).hour
+    return NAP_START_HOURS[0] <= hour < NAP_START_HOURS[1]
+
+
+def _gap_min(prev: dict[str, Any], nxt: dict[str, Any]) -> int:
+    return _elapsed_min(dt.datetime.fromisoformat(prev["wake"]), dt.datetime.fromisoformat(nxt["bedtime"]),
+                        prev.get("tz", ""))
+
+
+def _combine(group: list[dict[str, Any]]) -> dict[str, Any]:
+    """One night from consecutive sessions: first bedtime, last wake, summed minutes, gaps counted as awake."""
+    if len(group) == 1:
+        return group[0]
+    first, last = group[0], group[-1]
+    gaps = sum(_gap_min(a, b) for a, b in zip(group, group[1:]))
+    out: dict[str, Any] = {
+        "date": last["date"],
+        "bedtime": first["bedtime"],
+        "wake": last["wake"],
+        "time_in_bed_min": _elapsed_min(dt.datetime.fromisoformat(first["bedtime"]),
+                                        dt.datetime.fromisoformat(last["wake"]), first.get("tz", "")),
+    }
+    if first.get("tz"):
+        out["tz"] = first["tz"]
+    for key in ("sleep_min", "light_min", "deep_min", "rem_min", "cycles", "awakenings", "length_adjustment_min",
+                "snoring_min"):
+        values = [r[key] for r in group if r.get(key) is not None]
+        if values:
+            out[key] = round(sum(values), 1) if key == "snoring_min" else sum(values)
+    out["awake_min"] = sum(r.get("awake_min", 0) for r in group) + gaps
+    asleep = [(r["deep_pct"], r["sleep_min"]) for r in group if r.get("deep_pct") is not None and r.get("sleep_min")]
+    if asleep:
+        out["deep_pct"] = round(sum(p * m for p, m in asleep) / sum(m for _, m in asleep))
+    ratings = [r["rating_out_of_5"] for r in group if r.get("rating_out_of_5")]
+    if ratings:
+        out["rating_out_of_5"] = max(ratings)
+    tags = [t for r in group for t in r.get("tags", [])]
+    if tags:
+        out["tags"] = list(dict.fromkeys(tags))
+    notes = [r["note"] for r in group if r.get("note")]
+    if notes:
+        out["note"] = " / ".join(notes)
+    out["segments"] = [{"bedtime": r["bedtime"], "wake": r["wake"], "sleep_min": r.get("sleep_min")} for r in group]
+    out["gap_between_segments_min"] = gaps
+    return out
+
+
+def merge_sessions(records: list[dict[str, Any]], max_gap_min: int = 60) -> list[dict[str, Any]]:
+    """Join sessions the app recorded as separate pieces of one night (for example, tracking stopped at an alarm
+    and restarted). A session joins the one before it when it starts within max_gap_min of that one ending and
+    doesn't start in the afternoon; naps and other sessions stay separate. Input and output are sorted by bedtime."""
+    groups: list[list[dict[str, Any]]] = []
+    for rec in sorted(records, key=lambda r: r["bedtime"]):
+        if groups and not _is_afternoon(rec) and not _is_afternoon(groups[-1][-1]) \
+                and 0 <= _gap_min(groups[-1][-1], rec) <= max_gap_min:
+            groups[-1].append(rec)
+        else:
+            groups.append([rec])
+    return [_combine(g) for g in groups]
+
+
 def csv_text(data: bytes) -> str:
     if data[:2] == b"PK":
         with zipfile.ZipFile(io.BytesIO(data)) as zf:

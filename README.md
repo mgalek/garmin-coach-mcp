@@ -52,9 +52,9 @@ flowchart LR
 | `get_food_log` | Logged food, meals and nutrition goals |
 | `get_training_load` | Weekly volume and load, plus acute:chronic ratio (stand-in for Garmin's Training Status) |
 | `get_recovery_snapshot` | Sleep + HRV + resting HR + Body Battery + recent load in one call (stand-in for Training Readiness) |
-| `get_sleep_as_android` | *Optional.* Sleep as Android nights from a Drive backup: times, sleep, deep %, phases, rating, tags |
+| `get_sleep_as_android` | *Optional.* Every Sleep as Android session as the app saved it (a night tracked in two pieces shows as two entries): times, sleep, deep %, phases, rating, tags |
 | `compare_sleep` | *Optional.* Sleep as Android vs Garmin night by night, with average differences |
-| `get_combined_sleep` | *Optional.* One merged night: Sleep as Android's window and stages, Garmin's HRV, resting HR and respiration, with heart rate recalculated over the Sleep as Android window |
+| `get_combined_sleep` | *Optional.* One merged night: Sleep as Android's window and stages (nights the app recorded in pieces are joined), Garmin's HRV, resting HR and respiration, with heart rate recalculated over the Sleep as Android window |
 | `get_sleep_source_status` | *Optional.* Setup check for the Drive connection |
 
 ---
@@ -74,6 +74,8 @@ flowchart LR
 **Honest stand-ins.** Garmin doesn't expose Training Readiness, Training Status or Endurance Score through this API. Instead of pretending, the server computes clearly labeled stand-ins (acute vs chronic load, a recovery snapshot) and instructs Claude to say so.
 
 **Best source for each signal.** A phone on the mattress and a watch on the wrist disagree about when you fell asleep and woke up. `get_combined_sleep` takes timing and stages from Sleep as Android and physiology from Garmin, then recomputes heart rate from Garmin's 2-minute samples over the Sleep as Android window so the two line up. HRV stays Garmin's nightly figure, because the API has no beat-level data to recompute it, and the response says so.
+
+**A night is a night, however it was recorded.** Sleep as Android saves a new session whenever tracking stops and restarts, such as at an alarm or a snooze. The combined and comparison views join sessions that start within `SLEEP_MERGE_GAP_MIN` (default 60) minutes of the previous one, count the gap as awake time, and list the pieces under `segments`. Sessions starting between noon and 6 p.m. are naps and are never merged into a night.
 
 **Sleep data without extra OAuth scopes.** Sleep as Android backs up to Google Drive. Rather than asking for Drive access on your account, you share the backup folder with the server's own service account, which can read only what you've shared.
 
@@ -100,7 +102,8 @@ A few problems that only showed up against real systems, and how they were fixed
 2. **Real data beats synthetic data.** Tests on a synthetic export passed, but a decade of real Sleep as Android history (5,500+ nights) showed phase totals exceeding time in bed: the app nests deep and REM spans inside light spans. Fix: walk the timeline and assign each minute to one stage by priority (awake > REM > deep > light), so stage totals can never exceed time in bed.
 3. **Filenames aren't contracts.** Sleep as Android's Drive backup is a zip named `Sleep as Android Data`, with no extension. Fix: match on name and MIME type, then validate the content itself.
 4. **Check what a field really means.** The export's "Hours" column looked like sleep time, but across 5,590 nights it matched time in bed 97% of the time. The app stores detected awake time as a separate negative adjustment, so sleep minutes were overstated by anywhere from a few minutes to over two hours a night until the two were combined. The same check turned up daylight-saving nights an hour off, fixed by measuring time in bed in real elapsed time.
-5. **IAM is eventually consistent.** Granting permissions immediately after creating a service account can fail for a few seconds. The setup guide waits before binding roles.
+5. **One night, several recordings.** Sleep as Android stops tracking at the alarm, so a snooze or a lie-in becomes a second session. Using only the longest session per night reported a 172-minute disagreement with Garmin that was really a 2½-hour second segment. Sessions starting within an hour of the last one are now merged (477 nights across 12 years of history), with the pieces listed so the split stays visible; that night now lines up with Garmin within a minute.
+6. **IAM is eventually consistent.** Granting permissions immediately after creating a service account can fail for a few seconds. The setup guide waits before binding roles.
 
 ---
 
@@ -227,6 +230,7 @@ To hide the sleep tools, add `SLEEP_AS_ANDROID=off` to `--set-env-vars` and rede
 | `JWT_SIGNING_KEY` | yes | Signs Claude's tokens and encrypts stored sessions, from Secret Manager |
 | `GOOGLE_CLOUD_PROJECT` | yes | Project holding the Firestore database |
 | `SLEEP_AS_ANDROID` | no | `off` hides the Sleep as Android tools (default on) |
+| `SLEEP_MERGE_GAP_MIN` | no | Sleep as Android sessions this close together (minutes) count as one night (default 60; afternoon naps never merge) |
 | `PREFER_SLEEP_AS_ANDROID` | no | `true` tells Claude to use the combined view (Sleep as Android timing, Garmin HRV/HR) first |
 | `DEFAULT_TZ` | no | Fallback time zone if Garmin's profile has none (default UTC) |
 
@@ -251,12 +255,15 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests cover Sleep as Android parsing (including the real-world edge cases above), backup-file selection, unit conversions, response condensing, and the owner-only sign-in check. For local runs, `DEV_NO_AUTH=1 python server.py` starts the server without sign-in. It refuses to do so on Cloud Run.
+The tests cover Sleep as Android parsing (including the real-world edge cases above), merging split nights while keeping naps separate, the combined sleep view, backup-file selection, unit conversions, response condensing, and the owner-only sign-in check. For local runs, `DEV_NO_AUTH=1 python server.py` starts the server without sign-in. It refuses to do so on Cloud Run.
 
 Built with [FastMCP](https://gofastmcp.com), [httpx](https://www.python-httpx.org) and Garmin's [FIT Python SDK](https://github.com/garmin/fit-python-sdk).
 
 ## Roadmap
 
+- A warning when the two apps' sleep windows disagree by more than an hour, naming which Garmin numbers it affects
+- Sleep as Android's awake-time adjustment shown in the combined view
+- Weekly training load against a target range, to keep load in the productive zone and rising over time
 - Race results from Athlinks, matched to Garmin activities, to correlate taper, sleep and HRV with race-day performance
 - Cleaner metrics for non-running activities (e.g., cadence on strength and Pilates sessions)
 - A one-command setup script
