@@ -99,3 +99,38 @@ def test_time_in_bed_is_right_on_daylight_saving_nights():
     wake = dt.datetime(2026, 11, 1, 7, 0, tzinfo=TZ)
     rec = parse_export(record(bed, wake, hours=9.0))[0]
     assert rec["time_in_bed_min"] == 540 and rec["sleep_min"] == 530
+
+
+def _dec18_sessions():
+    from saa_fixture import TZ, record
+    d = dt.datetime
+    night = record(d(2026, 12, 17, 20, 58, tzinfo=TZ), d(2026, 12, 18, 6, 35, tzinfo=TZ),
+                   events=stage("DEEP", d(2026, 12, 17, 22, 0, tzinfo=TZ), d(2026, 12, 17, 23, 0, tzinfo=TZ)))
+    morning = record(d(2026, 12, 18, 6, 55, tzinfo=TZ), d(2026, 12, 18, 9, 26, tzinfo=TZ),
+                     events=stage("REM", d(2026, 12, 18, 7, 0, tzinfo=TZ), d(2026, 12, 18, 7, 30, tzinfo=TZ)))
+    nap = record(d(2026, 12, 16, 15, 15, tzinfo=TZ), d(2026, 12, 16, 16, 40, tzinfo=TZ), comment="#nap")
+    return parse_export(nap + night + morning)
+
+
+def test_split_night_is_merged_and_naps_stay_separate():
+    from sleep_android import merge_sessions
+    merged = merge_sessions(_dec18_sessions())
+    assert len(merged) == 2
+    nap, night = merged
+    assert nap["tags"] == ["nap"] and "segments" not in nap
+    assert (night["date"], night["bedtime"], night["wake"]) == ("2026-12-18", "2026-12-17 20:58", "2026-12-18 09:26")
+    assert night["time_in_bed_min"] == 748
+    assert night["sleep_min"] == (577 - 10) + (151 - 10)  # each session's sleep (fixture LenAdjust -10), summed
+    assert night["gap_between_segments_min"] == 20 and night["awake_min"] == 20
+    assert night["deep_min"] == 60 and night["rem_min"] == 30
+    assert [seg["bedtime"] for seg in night["segments"]] == ["2026-12-17 20:58", "2026-12-18 06:55"]
+
+
+def test_merge_gap_is_a_setting_and_afternoon_sessions_never_join():
+    from saa_fixture import TZ, record
+    from sleep_android import merge_sessions
+    assert len(merge_sessions(_dec18_sessions(), max_gap_min=15)) == 3  # 20-minute gap now too long
+    d = dt.datetime
+    lunch = record(d(2026, 12, 18, 11, 0, tzinfo=TZ), d(2026, 12, 18, 11, 50, tzinfo=TZ))
+    nap = record(d(2026, 12, 18, 12, 10, tzinfo=TZ), d(2026, 12, 18, 13, 0, tzinfo=TZ))
+    assert len(merge_sessions(parse_export(lunch + nap))) == 2
