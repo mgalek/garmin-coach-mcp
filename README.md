@@ -43,7 +43,7 @@ flowchart LR
 |---|---|
 | `get_profile` | Units, time zone, training days, heart-rate zones (incl. lactate threshold) |
 | `list_activities` | Workouts by date/type: distance, pace, HR, cadence, power, training effect, training load, HR-zone minutes |
-| `get_activity` | One workout in full, with lap splits decoded from the original FIT file |
+| `get_activity` | One workout in full, with lap splits and stride length decoded from the original FIT file; if the distance was edited in Garmin Connect, laps are scaled to match (as labeled estimates, with the watch's values kept) |
 | `get_daily_summary` | Steps, calories, intensity minutes, resting HR, stress, Body Battery per day |
 | `get_sleep` | Garmin sleep per night: stages, scores, HR, respiration, sleep stress |
 | `get_hrv` | Overnight HRV with weekly average, baseline and status |
@@ -77,6 +77,10 @@ flowchart LR
 
 **A night is a night, however it was recorded.** Sleep as Android saves a new session whenever tracking stops and restarts, such as at an alarm or a snooze. The combined and comparison views join sessions that start within `SLEEP_MERGE_GAP_MIN` (default 60) minutes of the previous one, count the gap as awake time, and list the pieces under `segments`. Sessions starting between noon and 6 p.m. are naps and are never merged into a night.
 
+**Say when the sources disagree.** If Garmin's sleep window differs from Sleep as Android's by more than `SLEEP_WINDOW_WARN_MIN` (default 60) minutes, the night gets a `window_warning` naming the Garmin numbers calculated over the longer window. On a month of real data that's about 2 nights in 30. The awake time Sleep as Android subtracts is shown as `awake_adjustment_min`, so time in bed and sleep minutes reconcile.
+
+**Edited workouts stay honest.** Garmin updates an activity's summary when you correct its distance (common on a treadmill), but never rewrites the watch file the lap splits come from. `get_activity` compares the two; if they differ by more than 1%, it sets `distance_edited`, scales lap distance, pace and stride by the correction ratio, labels them as estimates (the watch's error is rarely even), keeps the watch's originals as `watch_*` fields, and flags running power as approximate. Time, heart rate, steps and cadence don't depend on distance and are left alone.
+
 **Sleep data without extra OAuth scopes.** Sleep as Android backs up to Google Drive. Rather than asking for Drive access on your account, you share the backup folder with the server's own service account, which can read only what you've shared.
 
 ---
@@ -103,7 +107,8 @@ A few problems that only showed up against real systems, and how they were fixed
 3. **Filenames aren't contracts.** Sleep as Android's Drive backup is a zip named `Sleep as Android Data`, with no extension. Fix: match on name and MIME type, then validate the content itself.
 4. **Check what a field really means.** The export's "Hours" column looked like sleep time, but across 5,590 nights it matched time in bed 97% of the time. The app stores detected awake time as a separate negative adjustment, so sleep minutes were overstated by anywhere from a few minutes to over two hours a night until the two were combined. The same check turned up daylight-saving nights an hour off, fixed by measuring time in bed in real elapsed time.
 5. **One night, several recordings.** Sleep as Android stops tracking at the alarm, so a snooze or a lie-in becomes a second session. Using only the longest session per night reported a 172-minute disagreement with Garmin that was really a 2½-hour second segment. Sessions starting within an hour of the last one are now merged (477 nights across 12 years of history), with the pieces listed so the split stays visible; that night now lines up with Garmin within a minute.
-6. **IAM is eventually consistent.** Granting permissions immediately after creating a service account can fail for a few seconds. The setup guide waits before binding roles.
+6. **Lap time isn't moving time.** The first version of the edited-activity correction divided each lap's corrected distance by its lap time. A test against a real watch file with a pause in it produced a pace of 2:30:38/mi; lap time includes pauses, while the watch's pace uses moving speed. Scaling the watch's own speed fixed it, and a test now covers paused laps.
+7. **IAM is eventually consistent.** Granting permissions immediately after creating a service account can fail for a few seconds. The setup guide waits before binding roles.
 
 ---
 
@@ -230,6 +235,7 @@ To hide the sleep tools, add `SLEEP_AS_ANDROID=off` to `--set-env-vars` and rede
 | `JWT_SIGNING_KEY` | yes | Signs Claude's tokens and encrypts stored sessions, from Secret Manager |
 | `GOOGLE_CLOUD_PROJECT` | yes | Project holding the Firestore database |
 | `SLEEP_AS_ANDROID` | no | `off` hides the Sleep as Android tools (default on) |
+| `SLEEP_WINDOW_WARN_MIN` | no | Minutes of disagreement between the two apps' sleep windows that trigger a `window_warning` (default 60) |
 | `SLEEP_MERGE_GAP_MIN` | no | Sleep as Android sessions this close together (minutes) count as one night (default 60; afternoon naps never merge) |
 | `PREFER_SLEEP_AS_ANDROID` | no | `true` tells Claude to use the combined view (Sleep as Android timing, Garmin HRV/HR) first |
 | `DEFAULT_TZ` | no | Fallback time zone if Garmin's profile has none (default UTC) |
@@ -255,14 +261,14 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests cover Sleep as Android parsing (including the real-world edge cases above), merging split nights while keeping naps separate, the combined sleep view, backup-file selection, unit conversions, response condensing, and the owner-only sign-in check. For local runs, `DEV_NO_AUTH=1 python server.py` starts the server without sign-in. It refuses to do so on Cloud Run.
+The tests cover Sleep as Android parsing (including the real-world edge cases above), merging split nights while keeping naps separate, the combined sleep view and its warnings, edited-activity corrections (built from a real treadmill run), backup-file selection, unit conversions, response condensing, and the owner-only sign-in check. For local runs, `DEV_NO_AUTH=1 python server.py` starts the server without sign-in. It refuses to do so on Cloud Run.
 
 Built with [FastMCP](https://gofastmcp.com), [httpx](https://www.python-httpx.org) and Garmin's [FIT Python SDK](https://github.com/garmin/fit-python-sdk).
 
 ## Roadmap
 
-- A warning when the two apps' sleep windows disagree by more than an hour, naming which Garmin numbers it affects
-- Sleep as Android's awake-time adjustment shown in the combined view
+Detailed specs are in [BACKLOG.md](BACKLOG.md); release notes are in [CHANGELOG.md](CHANGELOG.md).
+
 - Weekly training load against a target range, to keep load in the productive zone and rising over time
 - Race results from Athlinks, matched to Garmin activities, to correlate taper, sleep and HRV with race-day performance
 - Cleaner metrics for non-running activities (e.g., cadence on strength and Pilates sessions)

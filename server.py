@@ -33,6 +33,7 @@ CLAUDE_CALLBACKS = [
 
 SAA_ENABLED = os.environ.get("SLEEP_AS_ANDROID", "on").strip().lower() not in ("off", "false", "0", "no")
 MERGE_GAP_MIN = int(os.environ.get("SLEEP_MERGE_GAP_MIN", "60"))
+WINDOW_WARN_MIN = int(os.environ.get("SLEEP_WINDOW_WARN_MIN", "60"))
 PREFER_SAA = os.environ.get("PREFER_SLEEP_AS_ANDROID", "false").strip().lower() in ("true", "1", "yes", "on")
 
 INSTRUCTIONS = """\
@@ -350,19 +351,70 @@ async def list_activities(
     }
 
 
-def _laps_from_fit(fit_bytes: bytes, imp: bool) -> list[dict]:
+EDIT_TOLERANCE = 0.01  # summary vs watch-file distance difference that counts as an edited activity
+
+
+def _read_fit(fit_bytes: bytes) -> tuple[list[dict], dict]:
+    """Raw lap and session messages from the original watch (FIT) file."""
     from garmin_fit_sdk import Decoder, Stream
 
     messages, _errors = Decoder(Stream.from_byte_array(bytearray(fit_bytes))).read(
         convert_datetimes_to_dates=False
     )
+    sessions = messages.get("session_mesgs") or [{}]
+    return messages.get("lap_mesgs", [])[:60], sessions[0]
+
+
+def _steps(lap: dict, on_foot: bool) -> int | None:
+    """Steps in a lap: stride count x 2 when the watch logged it, otherwise cadence x time."""
+    if not on_foot:
+        return None
+    strides = lap.get("total_strides") or lap.get("total_cycles")
+    if isinstance(strides, (int, float)) and strides > 0:
+        return round(strides * 2)
+    cad, secs = lap.get("avg_cadence"), lap.get("total_timer_time")
+    if isinstance(cad, (int, float)) and isinstance(secs, (int, float)) and cad > 0:
+        return round((cad + (lap.get("avg_fractional_cadence") or 0)) * 2 * secs / 60)
+    return None
+
+
+def build_laps(raw_laps: list[dict], imp: bool, ratio: float | None = None) -> list[dict]:
+    """Lap rows. With a correction ratio (edited distance / watch distance), distance, pace and stride are scaled
+    and the watch's own values are kept beside them under watch_*."""
     laps = []
-    for i, lap in enumerate(messages.get("lap_mesgs", [])[:60], start=1):
+    for i, lap in enumerate(raw_laps, start=1):
         sport = str(lap.get("sport") or "")
+        on_foot = "run" in sport or "walk" in sport
+        kind = "run" if on_foot else sport
+        secs = lap.get("total_timer_time")
+        meters = lap.get("total_distance")
         speed = lap.get("enhanced_avg_speed") or lap.get("avg_speed")
-        row: dict[str, Any] = {"lap": i, "time": hms(lap.get("total_timer_time"))}
-        put(row, dist(lap.get("total_distance"), imp))
-        put(row, pace_or_speed(speed, "run" if "run" in sport or "walk" in sport else sport, imp))
+        steps = _steps(lap, on_foot)
+        row: dict[str, Any] = {"lap": i, "time": hms(secs)}
+        if ratio and isinstance(meters, (int, float)) and meters > 0:
+            fixed = meters * ratio
+            put(row, dist(fixed, imp))
+            # Scale the watch's moving speed rather than dividing by lap time, which includes paused time.
+            if isinstance(speed, (int, float)) and speed > 0:
+                put(row, pace_or_speed(speed * ratio, kind, imp))
+            elif isinstance(secs, (int, float)) and secs > 0:
+                put(row, pace_or_speed(fixed / secs, kind, imp))
+            if steps:
+                row["stride_cm"] = round(100 * fixed / steps, 1)
+            watch: dict[str, Any] = {}
+            put(watch, dist(meters, imp))
+            put(watch, pace_or_speed(speed, kind, imp))
+            if steps:
+                watch["stride_cm"] = round(100 * meters / steps, 1)
+            row.update({f"watch_{k}": v for k, v in watch.items()})
+            row["estimated"] = True
+        else:
+            put(row, dist(meters, imp))
+            put(row, pace_or_speed(speed, kind, imp))
+            if steps and isinstance(meters, (int, float)) and meters > 0:
+                row["stride_cm"] = round(100 * meters / steps, 1)
+        if steps:
+            row["steps"] = steps
         for src, name in [("avg_heart_rate", "avg_hr"), ("max_heart_rate", "max_hr"),
                           ("avg_power", "avg_power_w"), ("intensity", "intensity"), ("lap_trigger", "trigger")]:
             if lap.get(src) is not None:
@@ -370,11 +422,36 @@ def _laps_from_fit(fit_bytes: bytes, imp: bool) -> list[dict]:
         cad = lap.get("avg_cadence")
         if isinstance(cad, (int, float)):
             frac = lap.get("avg_fractional_cadence") or 0
-            row["avg_cadence"] = round((cad + frac) * 2) if "run" in sport or "walk" in sport else cad
+            row["avg_cadence"] = round((cad + frac) * 2) if on_foot else cad
         if isinstance(lap.get("total_ascent"), (int, float)):
             row["ascent_ft" if imp else "ascent_m"] = round(lap["total_ascent"] * (3.28084 if imp else 1))
         laps.append({k: v for k, v in row.items() if v is not None})
     return laps
+
+
+def edit_correction(summary_m: Any, watch_m: Any, steps: Any, imp: bool) -> dict | None:
+    """How an edited activity's distance differs from what the watch recorded, or None if it wasn't edited."""
+    if not all(isinstance(v, (int, float)) and v > 0 for v in (summary_m, watch_m)):
+        return None
+    ratio = summary_m / watch_m
+    if abs(ratio - 1) <= EDIT_TOLERANCE:
+        return None
+    unit = "mi" if imp else "km"
+    out: dict[str, Any] = {
+        f"watch_distance_{unit}": dist(watch_m, imp)[1],
+        f"edited_distance_{unit}": dist(summary_m, imp)[1],
+        "ratio": round(ratio, 3),
+        "note": "This activity's distance was edited in Garmin Connect, but the watch file keeps the original. "
+                "Lap distance, pace and stride are scaled by the ratio and are estimates: the watch's error is "
+                "rarely even (on a treadmill it changes with speed). Time, heart rate, steps and cadence are "
+                "unaffected. Running power is derived partly from speed, so treat it as approximate. The watch's "
+                "own values are kept as watch_* fields.",
+        "power_approximate": True,
+    }
+    if isinstance(steps, (int, float)) and steps > 0:
+        out["stride_cm"] = round(100 * summary_m / steps, 1)
+        out["watch_stride_cm"] = round(100 * watch_m / steps, 1)
+    return out
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -383,7 +460,9 @@ async def get_activity(
     include_laps: bool = True,
 ) -> dict:
     """Full detail for one workout: the condensed summary, every other summary field Garmin records,
-    and (by default) lap-by-lap splits read from the original FIT file."""
+    and (by default) lap-by-lap splits read from the original FIT file, with stride length per lap. If the
+    distance was edited in Garmin Connect, distance_edited is true and laps are scaled to the edited distance
+    (marked as estimates, with the watch's original values beside them)."""
     detail = await call(f"/activity-service/activity/{activity_id}") or {}
     summary = detail.get("summaryDTO") or {}
     imp = await imperial()
@@ -398,7 +477,15 @@ async def get_activity(
     if include_laps:
         try:
             fit = await garmin().download_fit(activity_id)
-            out["laps"] = await asyncio.to_thread(_laps_from_fit, fit, imp) if fit else []
+            raw_laps, session = await asyncio.to_thread(_read_fit, fit) if fit else ([], {})
+            correction = edit_correction(summary.get("distance"), session.get("total_distance"),
+                                         summary.get("steps"), imp)
+            out["distance_edited"] = bool(correction)
+            if correction:
+                out["distance_correction"] = correction
+                if isinstance(summary.get("strideLength"), (int, float)):
+                    out["other_fields"]["strideLength_watch"] = out["other_fields"].pop("strideLength", None)
+            out["laps"] = build_laps(raw_laps, imp, correction["ratio"] if correction else None)
         except Exception as e:  # FIT parsing is best-effort
             log.warning("Lap parsing failed for %s: %s", activity_id, e.__class__.__name__)
             out["laps_note"] = "Could not read laps from the FIT file for this activity."
@@ -827,6 +914,9 @@ def merge_night(d: str, a: dict | None, g: dict | None, hrv: dict | None, hr_win
                   "gap_between_segments_min"):
             if a.get(k) is not None:
                 row[k] = a[k]
+        adjust = a.get("length_adjustment_min")
+        if isinstance(adjust, (int, float)) and adjust < 0:
+            row["awake_adjustment_min"] = -round(adjust)  # awake time the app subtracted from time in bed
     elif g:
         row["window_source"] = "Garmin (no Sleep as Android record this night)"
         for k in ("bedtime", "wake", "total_sleep_min", "light_min", "deep_min", "rem_min", "awake_min"):
@@ -857,6 +947,14 @@ def merge_night(d: str, a: dict | None, g: dict | None, hrv: dict | None, hr_win
             if gap:
                 row["garmin_window"] = {"bedtime": g.get("bedtime"), "wake": g.get("wake")}
                 row["sleep_as_android_minus_garmin"] = gap
+                worst = max(abs(v) for v in gap.values())
+                if worst > WINDOW_WARN_MIN:
+                    where = " and ".join(k.replace("_min", "") for k, v in gap.items() if abs(v) > WINDOW_WARN_MIN)
+                    row["window_warning"] = (
+                        f"Garmin's sleep window differs from Sleep as Android's by up to {worst} min ({where}). "
+                        "Garmin's HRV, respiration and sleep stress are calculated over Garmin's window, so they "
+                        "may include time awake (or miss time asleep); heart_rate_in_window follows Sleep as "
+                        "Android's window and is unaffected.")
     if garmin:
         row["garmin"] = garmin
     return row
@@ -911,7 +1009,9 @@ async def get_combined_sleep(start_date: DateArg = None, end_date: DateArg = Non
         "how_to_read": "Bedtime, wake, sleep minutes and stages come from window_source. Under garmin: "
                        "heart_rate_in_window is Garmin's heart rate over that window; HRV is Garmin's nightly value "
                        "(the API has no beat-level data to recalculate it); *_garmin_window values cover Garmin's own "
-                       "sleep window. sleep_as_android_minus_garmin shows timing gaps in minutes (positive = later).",
+                       "sleep window. sleep_as_android_minus_garmin shows timing gaps in minutes (positive = later); "
+                       "window_warning appears when they differ by more than an hour. sleep_min is time in bed minus "
+                       "awake_adjustment_min (awake time Sleep as Android detected) and any gaps between segments.",
     }
 
 
