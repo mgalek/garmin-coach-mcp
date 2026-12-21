@@ -111,3 +111,73 @@ def test_combined_night_falls_back_to_garmin():
                                                   "total_sleep_min": 450}, None, None, None)
     assert row["window_source"].startswith("Garmin") and row["sleep_min"] == 450
     assert "sleep_as_android_minus_garmin" not in row
+
+
+# --- Edited activities (test case: Dec 19 treadmill run, 4.36 mi on the watch, edited to 4.1 mi) ---
+
+MILE = 1609.344
+
+
+def _treadmill_laps():
+    def lap(meters, secs, cadence, power):
+        return {"sport": "running", "total_distance": meters, "total_timer_time": secs,
+                "enhanced_avg_speed": meters / secs, "avg_cadence": cadence, "avg_fractional_cadence": 0.0,
+                "avg_heart_rate": 130, "avg_power": power, "lap_trigger": "distance"}
+    return [lap(MILE, 647, 77.5, 300), lap(MILE, 621, 79.5, 314), lap(MILE, 628, 78.5, 310),
+            lap(MILE, 629, 78.5, 310), lap(0.36 * MILE, 249, 73.0, 272)]
+
+
+def test_edited_distance_is_detected_with_ratio_and_stride():
+    c = server.edit_correction(4.1 * MILE, 4.36 * MILE, 7192, imp=True)
+    assert c["watch_distance_mi"] == 4.36 and c["edited_distance_mi"] == 4.1 and c["ratio"] == 0.94
+    assert c["stride_cm"] == 91.7 and c["power_approximate"] is True
+    assert server.edit_correction(5000, 5030, 6000, imp=False) is None  # under 1%: GPS rounding, not an edit
+    assert server.edit_correction(None, 5000, None, imp=True) is None  # e.g. Pilates: no distance
+
+
+def test_laps_are_scaled_as_estimates_and_keep_the_watch_values():
+    c = server.edit_correction(4.1 * MILE, 4.36 * MILE, 7192, imp=True)
+    laps = server.build_laps(_treadmill_laps(), imp=True, ratio=4.1 / 4.36)
+    first = laps[0]
+    assert first["time"] == "10:47" and first["avg_hr"] == 130 and first["avg_cadence"] == 155  # unchanged
+    assert first["watch_pace_per_mi"] == "10:47" and first["watch_distance_mi"] == 1.0
+    assert first["pace_per_mi"] == "11:28" and first["distance_mi"] == 0.94 and first["estimated"] is True
+    assert [lap["pace_per_mi"] for lap in laps[1:4]] == ["11:00", "11:08", "11:09"]  # spec: ~11:01 with the ratio rounded to 0.940
+    assert first["stride_cm"] < first["watch_stride_cm"]
+    assert c["ratio"] == 0.94
+
+
+def test_unedited_laps_get_stride_and_no_estimate_flag():
+    laps = server.build_laps(_treadmill_laps()[:1], imp=False)
+    assert laps[0]["distance_km"] == 1.61 and "estimated" not in laps[0] and "watch_pace_per_km" not in laps[0]
+    assert laps[0]["steps"] == 1671 and laps[0]["stride_cm"] == 96.3
+    assert server.build_laps([{"sport": "training", "total_timer_time": 1800, "avg_heart_rate": 95}], imp=True)
+
+
+# --- Combined sleep: window warning and awake adjustment ---
+
+def _saa(**kw):
+    return {"bedtime": "2026-12-17 20:58", "wake": "2026-12-18 06:35", "time_in_bed_min": 577, "sleep_min": 570,
+            "length_adjustment_min": -7, **kw}
+
+
+def test_large_window_gap_gets_a_warning_and_small_one_does_not():
+    garmin = {"bedtime": "2026-12-17 21:10", "wake": "2026-12-18 09:27", "avg_hr": 57.0}
+    row = server.merge_night("2026-12-18", _saa(), garmin, None, None, None)
+    assert row["sleep_as_android_minus_garmin"]["wake_min"] == -172
+    assert "172 min (wake)" in row["window_warning"]
+    close = {"bedtime": "2026-12-17 21:10", "wake": "2026-12-18 06:36"}
+    assert "window_warning" not in server.merge_night("2026-12-18", _saa(), close, None, None, None)
+
+
+def test_awake_adjustment_is_shown_and_explains_sleep_minutes():
+    row = server.merge_night("2026-12-18", _saa(), None, None, None, None)
+    assert row["awake_adjustment_min"] == 7
+    assert row["time_in_bed_min"] - row["awake_adjustment_min"] == row["sleep_min"]
+
+
+def test_scaled_pace_uses_moving_speed_not_paused_lap_time():
+    # Lap time includes a 2-minute pause; the watch's moving speed doesn't. Scaling must keep that distinction.
+    lap = {"sport": "running", "total_distance": MILE, "total_timer_time": 600 + 120, "enhanced_avg_speed": MILE / 600}
+    row = server.build_laps([lap], imp=True, ratio=0.9)[0]
+    assert row["watch_pace_per_mi"] == "10:00" and row["pace_per_mi"] == "11:07"
